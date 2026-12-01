@@ -332,10 +332,7 @@ impl Board {
         match self {
             Self::Shared(session) => {
                 use fujimod_emulator_devices::capability::AnalogInputs;
-                let node = session
-                    .node("xp4-adc")
-                    .or_else(|_| session.node("xpp-adc"))
-                    .map_err(|_| "XP4 ADC inputs are not wired")?;
+                let node = fujimod_emulator_xp4_board::shared::adc_node(session)?;
                 session
                     .board
                     .edit_capability::<dyn AnalogInputs, _>(node, |adc| {

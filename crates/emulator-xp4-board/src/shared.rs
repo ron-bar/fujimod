@@ -733,10 +733,7 @@ impl Inputs {
         sample: u16,
     ) -> Result<(), String> {
         use fujimod_emulator_devices::capability::AnalogInputs;
-        let node = session
-            .node("xp4-adc")
-            .or_else(|_| session.node("xpp-adc"))
-            .map_err(|_| "XP4 ADC inputs are not wired")?;
+        let node = adc_node(session)?;
         session
             .board
             .edit_capability::<dyn AnalogInputs, _>(node, |adc| adc.set_sample(channel, sample))
@@ -809,6 +806,16 @@ impl Inputs {
             .board
             .with_device_inputs::<Dwc3, _>(node, |usb, now| f(&mut usb.0.lock().unwrap(), now))
     }
+}
+
+/// The session node of the board's external ADC: the XP4 ADC, or the
+/// X-Processor Pro converter. A board built from a SoC plan names the
+/// converter by its block id, `adc` (catalog/soc/xpp/blocks/adc.json).
+pub fn adc_node(session: &Session) -> Result<usize, String> {
+    ["xp4-adc", "xpp-adc", "adc"]
+        .into_iter()
+        .find_map(|name| session.node(name).ok())
+        .ok_or_else(|| "XP4 ADC inputs are not wired".into())
 }
 
 /// Queue `edges` detent edges on the command dial wired to a countdown-timer
