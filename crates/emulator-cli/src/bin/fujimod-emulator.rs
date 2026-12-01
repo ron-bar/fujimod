@@ -428,8 +428,16 @@ impl Actions {
         (!self.taps.is_empty()).then(|| self.taps.join(","))
     }
 
-    /// Refuse the inputs a processor's runner does not schedule.
-    fn refuse(&self, generation: &str, timed_writes: bool, power: bool) -> Result<(), String> {
+    /// Refuse the inputs a processor's runner does not schedule: timed GPIO
+    /// inputs unless `timed_gpio`, timed pokes unless `timed_pokes`, power
+    /// inputs unless `power`.
+    fn refuse(
+        &self,
+        generation: &str,
+        timed_gpio: bool,
+        timed_pokes: bool,
+        power: bool,
+    ) -> Result<(), String> {
         if !self.positions.is_empty() {
             return Err(format!("set actions need an XP5 run, not {generation}"));
         }
@@ -443,12 +451,14 @@ impl Actions {
                 "power_input actions need an XP4 run, not {generation}"
             ));
         }
-        if !timed_writes
-            && (self.gpio.iter().any(|gpio| gpio.0 != 0)
-                || self.pokes.iter().any(|poke| poke.0 != 0))
-        {
+        if !timed_gpio && self.gpio.iter().any(|gpio| gpio.0 != 0) {
             return Err(format!(
-                "timed gpio and poke actions need an XP5 run; {generation} applies them at 0 ms"
+                "timed gpio actions need an XP5 or application-profile run; {generation} applies them at 0 ms"
+            ));
+        }
+        if !timed_pokes && self.pokes.iter().any(|poke| poke.0 != 0) {
+            return Err(format!(
+                "timed poke actions need an XP5 run; {generation} applies them at 0 ms"
             ));
         }
         Ok(())
@@ -687,7 +697,7 @@ fn run_exr2(mut boot_options: Boot) -> Result<Outcome, String> {
             ("save_card", run.save_card.is_some()),
         ],
     )?;
-    boot_options.actions.refuse("EXR II", false, false)?;
+    boot_options.actions.refuse("EXR II", false, false, false)?;
     if boot_options.cards.sd_card_2.is_some() {
         return Err("an EXR II body has one SD card slot".into());
     }
@@ -884,7 +894,7 @@ fn run_xp5(boot_options: Boot) -> Result<Outcome, String> {
             ("save_card", run_options.save_card.is_some()),
         ],
     )?;
-    boot_options.actions.refuse("XP5", true, false)?;
+    boot_options.actions.refuse("XP5", true, true, false)?;
     if boot_options.camera.nand_image.is_some() {
         return Err("camera.nand_image does not apply to XP5 runs".into());
     }
@@ -976,7 +986,9 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
             ("hash", run.hash.is_some()),
         ],
     )?;
-    options.actions.refuse("application-profile", false, true)?;
+    options
+        .actions
+        .refuse("application-profile", true, false, true)?;
     let resolved = options.resolved.clone();
     let card = Boot::card(&options.cards.first());
     if !card.present || card.write_protected {
@@ -1055,8 +1067,12 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
     if let Some(scene) = scene {
         started.board.set_scene(&scene)?;
     }
-    for (_, port, pin, high) in &options.actions.gpio {
-        started.board.gpio_input(*port, *pin, *high)?;
+    let mut gpio = options.actions.gpio.clone();
+    gpio.sort_by_key(|input| input.0);
+    let mut gpio = std::collections::VecDeque::from(gpio);
+    while let Some(&(0, port, pin, high)) = gpio.front() {
+        started.board.gpio_input(port, pin, high)?;
+        gpio.pop_front();
     }
     for (_, address, word) in &options.actions.pokes {
         started.board.write(*address, &word.to_le_bytes())?;
@@ -1084,6 +1100,16 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
             }
             board.board.key_input(wire, *pressed)?;
             keys.pop_front();
+        }
+        let mut next_gpio = None;
+        while let Some(&(at_ms, port, pin, high)) = gpio.front() {
+            let at = deadline(Duration::from_millis(at_ms));
+            if at > now {
+                next_gpio = Some(at);
+                break;
+            }
+            board.board.gpio_input(port, pin, high)?;
+            gpio.pop_front();
         }
         let mut next_power = None;
         while let Some(input) = power_inputs.front() {
@@ -1126,6 +1152,7 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
             .chain(next_frame)
             .chain(next_patch)
             .chain(next_key)
+            .chain(next_gpio)
             .chain(next_power)
             .min())
     })?;
@@ -1506,7 +1533,7 @@ mod tests {
         assert_eq!(edges.len(), 6);
         assert!(
             actions
-                .refuse("EXR II", false, false)
+                .refuse("EXR II", false, false, false)
                 .err()
                 .unwrap()
                 .contains("XP5")
@@ -1516,6 +1543,28 @@ mod tests {
         ]))
         .unwrap();
         assert!(Actions::from_list(&misaligned.0).is_err());
+        let shutter: fujimod_camera::Actions = serde_json::from_value(serde_json::json!([
+            {"at_ms": 0, "gpio": {"port": 0, "pin": 0, "high": false}},
+            {"at_ms": 800, "gpio": {"port": 0, "pin": 1, "high": false}}
+        ]))
+        .unwrap();
+        let shutter = Actions::from_list(&shutter.0).unwrap();
+        assert!(shutter.refuse("EXR II", false, false, false).is_err());
+        assert!(
+            shutter
+                .refuse("application-profile", true, false, true)
+                .is_ok()
+        );
+        let timed_poke: fujimod_camera::Actions = serde_json::from_value(serde_json::json!([
+            {"at_ms": 10, "poke": {"address": 4096, "value": 7}}
+        ]))
+        .unwrap();
+        let timed_poke = Actions::from_list(&timed_poke.0).unwrap();
+        assert!(
+            timed_poke
+                .refuse("application-profile", true, false, true)
+                .is_err()
+        );
     }
 
     #[test]
